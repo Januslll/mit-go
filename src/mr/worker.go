@@ -1,17 +1,17 @@
 // worker.go
 package mr
 
-import "fmt"
-import "log"
-import "net/rpc"
 import (
-	"hash/fnv"
-	"os"
-	"io/ioutil"
 	"encoding/json"
-	"strconv"
-	"sort"
 	"errors"
+	"fmt"
+	"hash/fnv"
+	"io/ioutil"
+	"log"
+	"net/rpc"
+	"os"
+	"sort"
+	"strconv"
 )
 
 //
@@ -195,7 +195,9 @@ func DoReduceTask(reducef func(string, []string) string, mapNum int, reduceTaskI
 // returns false if something goes wrong.
 //
 func call(rpcname string, args interface{}, reply interface{}) bool {
+	// windows & mac RPC config
 	c, err := rpc.DialHTTP("tcp", "127.0.0.1"+":1234")
+	// linux RPC config
 	//c, err := rpc.DialHTTP("unix", "mr-socket")
 	if err != nil {
 		log.Fatal("dialing:", err)

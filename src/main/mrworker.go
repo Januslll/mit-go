@@ -9,12 +9,13 @@ package main
 // go run mrworker.go ../mrapps/wc.so
 //
 
-import "mr"
-import "plugin"
-import "fmt"
 import (
+	"fmt"
 	"log"
 	"os"
+	"plugin"
+
+	"github.com/Januslll/mit-go/src/mr"
 )
 
 func main() {

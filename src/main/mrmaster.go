@@ -9,10 +9,11 @@ package main
 //
 
 import (
-	"time"
 	"fmt"
-	"mr"
 	"os"
+	"time"
+
+	"github.com/Januslll/mit-go/src/mr"
 )
 
 func main() {
@@ -32,5 +33,5 @@ func main() {
 	}
 
 	fmt.Println("任务完成")
-	time.Sleep(time.Second * 10)
+	// time.Sleep(time.Second * 10)
 }

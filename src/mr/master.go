@@ -1,16 +1,15 @@
 // master.go
 package mr
 
-import "log"
-import "net"
-import "net/rpc"
 import (
+	"errors"
+	"fmt"
+	"log"
+	"net"
 	"net/http"
+	"net/rpc"
 	"sync"
 	"time"
-	"fmt"
-	"os"
-	"errors"
 )
 
 // 任务状态定义
@@ -67,9 +66,11 @@ func MakeMaster(files []string, nReduce int) *Master {
 func (m *Master) server() {
 	rpc.Register(m)
 	rpc.HandleHTTP()
-	//l, e := net.Listen("tcp", "127.0.0.1:1234")
-	os.Remove("mr-socket")
-	l, e := net.Listen("unix", "mr-socket")
+	// windows & mac RPC config
+	l, e := net.Listen("tcp", "127.0.0.1:1234")
+	// linux RPC config
+	// os.Remove("mr-socket")
+	// l, e := net.Listen("unix", "mr-socket")
 	if e != nil {
 		log.Fatal("listen error:", e)
 	}
