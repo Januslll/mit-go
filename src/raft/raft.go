@@ -17,14 +17,15 @@ package raft
 //   in the same server.
 //
 
-import "sync"
-import "sync/atomic"
-import "labrpc"
+import (
+	"sync"
+	"sync/atomic"
+
+	"github.com/Januslll/mit-go/src/labrpc"
+)
 
 // import "bytes"
 // import "labgob"
-
-
 
 //
 // as each Raft peer becomes aware that successive log entries are
@@ -57,6 +58,13 @@ type Raft struct {
 	// Look at the paper's Figure 2 for a description of what
 	// state a Raft server must maintain.
 
+	currentTerm int                 // service current term
+	votedFor    int                 // vote for service id
+	log         map[int]interface{} // log item
+	commitIndex int                 // last commit item index
+	lastApplied int                 // last applied item index
+	nextIndex   []int               // the leader maintain the next item index for each server,init from leader's last item index +1
+	matchIndex  []int               // the leader maintain the last applied item index for each server,init from 0
 }
 
 // return currentTerm and whether this server
@@ -85,7 +93,6 @@ func (rf *Raft) persist() {
 	// rf.persister.SaveRaftState(data)
 }
 
-
 //
 // restore previously persisted state.
 //
@@ -108,15 +115,16 @@ func (rf *Raft) readPersist(data []byte) {
 	// }
 }
 
-
-
-
 //
 // example RequestVote RPC arguments structure.
 // field names must start with capital letters!
 //
 type RequestVoteArgs struct {
 	// Your data here (2A, 2B).
+	Term         int // 任期号
+	CandidateID  int // 候选人ID
+	LastLogIndex int // 候选人最新日志条目索引值
+	LastLogTerm  int // 候选人最新日志条目对应的任期号
 }
 
 //
@@ -125,6 +133,8 @@ type RequestVoteArgs struct {
 //
 type RequestVoteReply struct {
 	// Your data here (2A).
+	Term        int  // 当前任期号(接受者任期号)
+	VoteGranted bool // 为候选人投票为true，否则为false
 }
 
 //
@@ -132,6 +142,8 @@ type RequestVoteReply struct {
 //
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	// Your code here (2A, 2B).
+	curTerm, isLeader := rf.GetState()
+
 }
 
 //
@@ -168,7 +180,6 @@ func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *Reques
 	return ok
 }
 
-
 //
 // the service using Raft (e.g. a k/v server) wants to start
 // agreement on the next command to be appended to Raft's log. if this
@@ -189,7 +200,6 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	isLeader := true
 
 	// Your code here (2B).
-
 
 	return index, term, isLeader
 }
@@ -236,7 +246,6 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
-
 
 	return rf
 }
