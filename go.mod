@@ -1,6 +1,6 @@
 module mit-go
 
-go 1.15
+go 1.26
 
 require github.com/Januslll/mit-go v1.0.0
 

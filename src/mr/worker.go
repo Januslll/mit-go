@@ -1,9 +1,7 @@
-// worker.go
 package mr
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"hash/fnv"
 	"io/ioutil"
@@ -14,191 +12,155 @@ import (
 	"strconv"
 )
 
-//
-// MapPhase functions return a slice of KeyValue.
-//
+// KeyValue is the intermediate data type produced by Map and consumed by Reduce.
 type KeyValue struct {
 	Key   string
 	Value string
 }
 
-//
-// use ihash(key) % NReduce to choose the reduce
-// task number for each KeyValue emitted by MapPhase.
-//
+// ihash deterministically maps a key to a reduce bucket via FNV hash.
+// Used as: ihash(key) % nReduce → which reduce task handles this key.
 func ihash(key string) int {
 	h := fnv.New32a()
 	h.Write([]byte(key))
 	return int(h.Sum32() & 0x7fffffff)
 }
 
-// Worker 主线程,循环请求任务以及报告任务
+// Worker is the main loop: repeatedly request a task, execute it, report result.
+// mapf and reducef are loaded from a plugin (.so file) by mrworker.go.
 func Worker(mapf func(string, string) []KeyValue,
 	reducef func(string, []string) string) {
 
 	for {
-		// 请求任务
-		reply := ReqTaskReply{}
-		reply = reqTask()
+		reply := reqTask()
 		if reply.TaskDone {
 			break
 		}
-		// 执行任务
 		err := doTask(mapf, reducef, reply.Task)
 		if err != nil {
 			reportTask(reply.Task.TaskIndex, false)
+			continue
 		}
-		// 报告任务结果
 		reportTask(reply.Task.TaskIndex, true)
 	}
-	return
 }
 
-// 请求任务
+// reqTask sends a HandleTaskReq RPC to the Master and returns the assigned task.
 func reqTask() ReqTaskReply {
-	// 声明参数并赋值
-	args := ReqTaskArgs{}
-	args.WorkerStatus = true
-
+	args := ReqTaskArgs{WorkerStatus: true}
 	reply := ReqTaskReply{}
-
-	// RPC调用
 	if ok := call("Master.HandleTaskReq", &args, &reply); !ok {
-		log.Fatal("请求任务失败...")
+		log.Fatal("request task failed")
 	}
-
 	return reply
 }
 
-// 报告任务结果
-func reportTask(taskIndex int, isDone bool) ReportTaskReply {
-	// 声明参数并赋值
-	args := ReportTaskArgs{}
-	args.IsDone = isDone
-	args.TaskIndex = taskIndex
-	args.WorkerStatus = true
-
+// reportTask sends a HandleTaskReport RPC to inform the Master of task completion.
+func reportTask(taskIndex int, isDone bool) {
+	args := ReportTaskArgs{
+		WorkerStatus: true,
+		TaskIndex:    taskIndex,
+		IsDone:       isDone,
+	}
 	reply := ReportTaskReply{}
-
-	// RPC调用
-	if ok := call("Master.HandleTaskReport", &args, &reply); !ok {
-		log.Fatal("报告任务失败...")
-	}
-	return reply
-
+	call("Master.HandleTaskReport", &args, &reply)
 }
 
-// 执行任务
+// doTask dispatches to DoMapTask or DoReduceTask based on the task phase.
 func doTask(mapf func(string, string) []KeyValue, reducef func(string, []string) string, task Task) error {
-	if task.TaskPhase == MapPhase {
-		err := DoMapTask(mapf, task.FileName, task.TaskIndex, task.ReduceNum)
-		return err
-	} else if task.TaskPhase == ReducePhase {
-		err := DoReduceTask(reducef, task.MapNum, task.TaskIndex)
-		return err
-	} else {
-		log.Fatal("请求任务的任务阶段返回值异常...")
-		return errors.New("请求任务的任务阶段返回值异常")
+	switch task.TaskPhase {
+	case MapPhase:
+		return DoMapTask(mapf, task.FileName, task.TaskIndex, task.ReduceNum)
+	case ReducePhase:
+		return DoReduceTask(reducef, task.MapNum, task.TaskIndex)
+	default:
+		return fmt.Errorf("unknown task phase: %v", task.TaskPhase)
 	}
-	return nil
 }
 
-// 执行map任务
+// DoMapTask reads the input file, runs mapf, and writes intermediate files.
+// For map task X with R reduce tasks, it produces files: mr-X-0, mr-X-1, ..., mr-X-(R-1).
+// Each KV pair is routed to file mr-X-Y where Y = ihash(key) % R.
+// Uses temp file + rename for atomic writes (crash safety).
 func DoMapTask(mapf func(string, string) []KeyValue, fileName string, mapTaskIndex int, reduceNum int) error {
-
-	fmt.Println("开始处理Map任务...")
-	// 打开文件
 	file, err := os.Open(fileName)
 	if err != nil {
-		log.Fatalf("cannot open %v", fileName)
-		return err
+		return fmt.Errorf("cannot open %v: %v", fileName, err)
 	}
-	// 读取文件内容
 	content, err := ioutil.ReadAll(file)
 	if err != nil {
-		log.Fatalf("cannot read %v", fileName)
-		return err
+		return fmt.Errorf("cannot read %v: %v", fileName, err)
 	}
 	file.Close()
-	// 输入map程序
+
 	kva := mapf(fileName, string(content))
+
 	for i := 0; i < reduceNum; i++ {
-		// 中间输出文件名mr-X-Y
 		intermediateFileName := intermediateName(mapTaskIndex, i)
-		fmt.Printf("doMap文件名%s创建\n", intermediateFileName)
-		// 创建中间输出文件,并存储为JSON格式
-		file, _ := os.Create(intermediateFileName)
-		enc := json.NewEncoder(file)
+		tmpFile, err := ioutil.TempFile("", "mr-tmp-*")
+		if err != nil {
+			return fmt.Errorf("cannot create temp file: %v", err)
+		}
+		enc := json.NewEncoder(tmpFile)
 		for _, kv := range kva {
 			if ihash(kv.Key)%reduceNum == i {
 				enc.Encode(&kv)
 			}
 		}
-		file.Close()
+		tmpFile.Close()
+		os.Rename(tmpFile.Name(), intermediateFileName)
 	}
 	return nil
 }
 
-// 执行reduce任务
+// DoReduceTask reads all intermediate files for this reduce task, aggregates values
+// by key, calls reducef, and writes the final output.
+// For reduce task Y with M map tasks, it reads: mr-0-Y, mr-1-Y, ..., mr-(M-1)-Y.
+// Output goes to mr-out-Y. Uses temp file + rename for atomic writes.
 func DoReduceTask(reducef func(string, []string) string, mapNum int, reduceTaskIndex int) error {
-	fmt.Println("开始处理Reduce任务...")
-	// map:string->[]string
 	res := make(map[string][]string)
 	for i := 0; i < mapNum; i++ {
-		// 打开中间文件
 		intermediateFileName := intermediateName(i, reduceTaskIndex)
 		file, err := os.Open(intermediateFileName)
 		if err != nil {
-			log.Fatalf("cannot open %v", intermediateFileName)
-			return err
+			return fmt.Errorf("cannot open %v: %v", intermediateFileName, err)
 		}
-		// 反序列化JSON格式文件
 		dec := json.NewDecoder(file)
-		// 读取文件内容
 		for {
 			var kv KeyValue
-			err := dec.Decode(&kv)
-			if err != nil {
+			if err := dec.Decode(&kv); err != nil {
 				break
-			}
-			_, ok := res[kv.Key]
-			if !ok {
-				res[kv.Key] = make([]string, 0)
 			}
 			res[kv.Key] = append(res[kv.Key], kv.Value)
 		}
 		file.Close()
 	}
-	// 提取key值,用于排序
+
 	var keys []string
 	for k := range res {
 		keys = append(keys, k)
 	}
-	// key值排序
 	sort.Strings(keys)
-	outputFileName := outputName(reduceTaskIndex)
-	fmt.Printf("doReduce输出%s文件名\n", outputFileName)
-	outputFile, _ := os.Create(outputFileName)
+
+	tmpFile, err := ioutil.TempFile("", "mr-out-tmp-*")
+	if err != nil {
+		return fmt.Errorf("cannot create temp file: %v", err)
+	}
 	for _, k := range keys {
 		output := reducef(k, res[k])
-		// 输出reduce的结果到mr-out-X文件中
-		fmt.Fprintf(outputFile, "%v %v\n", k, output)
+		fmt.Fprintf(tmpFile, "%v %v\n", k, output)
 	}
-	outputFile.Close()
+	tmpFile.Close()
 
+	outputFileName := outputName(reduceTaskIndex)
+	os.Rename(tmpFile.Name(), outputFileName)
 	return nil
 }
 
-//
-// send an RPC request to the master, wait for the response.
-// usually returns true.
-// returns false if something goes wrong.
-//
+// call sends an RPC request to the Master via Unix domain socket.
 func call(rpcname string, args interface{}, reply interface{}) bool {
-	// windows & mac RPC config
-	c, err := rpc.DialHTTP("tcp", "127.0.0.1"+":1234")
-	// linux RPC config
-	//c, err := rpc.DialHTTP("unix", "mr-socket")
+	sockname := masterSock()
+	c, err := rpc.DialHTTP("unix", sockname)
 	if err != nil {
 		log.Fatal("dialing:", err)
 	}
@@ -213,17 +175,12 @@ func call(rpcname string, args interface{}, reply interface{}) bool {
 	return false
 }
 
-// 中间文件名
+// intermediateName returns the intermediate file name for map task X, reduce task Y: "mr-X-Y".
 func intermediateName(mapTaskIndex int, reduceTaskIndex int) string {
-
-	var fileName string
-	fileName = "mr" + "-" + strconv.Itoa(mapTaskIndex) + "-" + strconv.Itoa(reduceTaskIndex)
-	return fileName
+	return "mr" + "-" + strconv.Itoa(mapTaskIndex) + "-" + strconv.Itoa(reduceTaskIndex)
 }
 
-// 输出文件名
+// outputName returns the final output file name for reduce task Y: "mr-out-Y".
 func outputName(reduceTaskIndex int) string {
-	var fileName string
-	fileName = "mr-out-" + strconv.Itoa(reduceTaskIndex)
-	return fileName
+	return "mr-out-" + strconv.Itoa(reduceTaskIndex)
 }

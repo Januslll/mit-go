@@ -1,37 +1,28 @@
-// rpc.go
 package mr
 
 import "time"
 
-//
-// RPC 定义
-//
-
+// TaskStatus represents the lifecycle state of a task.
 type TaskStatus string
+
+// TaskPhase represents which phase the MapReduce job is in.
 type TaskPhase string
+
 type TimeDuration time.Duration
 
-// 任务状态常量
 const (
-	// 就绪
 	TaskStatusReady   TaskStatus = "ready"
-	// 队列中
 	TaskStatusQueue   TaskStatus = "queue"
-	// 执行中
 	TaskStatusRunning TaskStatus = "running"
-	// 已完成
 	TaskStatusFinish  TaskStatus = "finish"
-	// 任务错误
 	TaskStatusErr     TaskStatus = "error"
 )
 
-//任务阶段常量
 const (
 	MapPhase    TaskPhase = "map"
 	ReducePhase TaskPhase = "reduce"
 )
 
-// 时间常量
 const (
 	Nanosecond     time.Duration = 1
 	Microsecond                  = 1000 * Nanosecond
@@ -39,51 +30,38 @@ const (
 	Second                       = 1000 * Millisecond
 	Minute                       = 60 * Second
 	Hour                         = 60 * Minute
-	MaxTaskRunTime               = 10 * Second
+	MaxTaskRunTime               = 10 * Second // Worker must finish within 10s, otherwise Master re-assigns the task
 )
 
-// 任务定义
+// Task is the unit of work sent from Master to Worker via RPC.
 type Task struct {
-	// 操作阶段：map/reduce
-	TaskPhase TaskPhase
-	// map个数
-	MapNum int
-	// reduce个数
-	ReduceNum int
-	// 任务序号
-	TaskIndex int
-	// 文件名
-	FileName string
-	// 是否完成
-	IsDone bool
+	TaskPhase TaskPhase // which phase: map or reduce
+	MapNum    int       // total number of map tasks (reduce needs this to read all intermediate files)
+	ReduceNum int       // total number of reduce tasks (map needs this to partition output)
+	TaskIndex int       // index of this task within its phase
+	FileName  string    // input file name (only used in map phase)
+	IsDone    bool
 }
 
-// 请求任务参数
+// ReqTaskArgs is the argument for the HandleTaskReq RPC (Worker → Master).
 type ReqTaskArgs struct {
-	// 当前worker存活,可以执行任务
 	WorkerStatus bool
 }
 
-// 请求任务返回值
+// ReqTaskReply is the reply for the HandleTaskReq RPC (Master → Worker).
 type ReqTaskReply struct {
-	// 返回一个任务
-	Task Task
-	// 是否完成所有任务
-	TaskDone bool
+	Task     Task // the assigned task
+	TaskDone bool // true if all tasks are done and worker should exit
 }
 
-// 报告任务参数
+// ReportTaskArgs is the argument for the HandleTaskReport RPC (Worker → Master).
 type ReportTaskArgs struct {
-	// 当前worker存活,可以执行任务
 	WorkerStatus bool
-	// 任务序号
-	TaskIndex int
-	// 是否完成
-	IsDone bool
+	TaskIndex    int  // which task was completed/failed
+	IsDone       bool // true = success, false = failure
 }
 
-// 报告任务返回值
+// ReportTaskReply is the reply for the HandleTaskReport RPC (Master → Worker).
 type ReportTaskReply struct {
-	// master响应是否处理成功
 	MasterAck bool
 }

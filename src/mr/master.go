@@ -1,50 +1,38 @@
-// master.go
 package mr
 
 import (
-	"errors"
-	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"net/rpc"
+	"os"
 	"sync"
 	"time"
 )
 
-// 任务状态定义
+// TaskState tracks the runtime status and timing of a single task.
 type TaskState struct {
-	// 状态
-	Status TaskStatus
-	// 开始执行时间
+	Status    TaskStatus
 	StartTime time.Time
 }
 
-// Master结构定义
+// Master coordinates the MapReduce job: assigns tasks, tracks progress,
+// handles timeouts, and transitions between Map and Reduce phases.
 type Master struct {
-	// 任务队列
-	TaskChan chan Task
-	// 输入文件
-	Files []string
-	// map数目
-	MapNum int
-	// reduce数目
-	ReduceNum int
-	// 任务阶段
-	TaskPhase TaskPhase
-	// 任务状态
-	TaskState []TaskState
-	// 互斥锁
-	Mutex sync.Mutex
-	// 是否完成
-	IsDone bool
+	TaskChan  chan Task    // buffered channel serving as the task queue
+	Files     []string    // input file list
+	MapNum    int         // number of map tasks (= number of input files)
+	ReduceNum int         // number of reduce tasks
+	TaskPhase TaskPhase   // current phase: MapPhase or ReducePhase
+	TaskState []TaskState // per-task state array (re-created when switching phases)
+	Mutex     sync.Mutex  // protects TaskState from concurrent RPC access
+	IsDone    bool        // true when all reduce tasks are finished
 }
 
-// 启动Master
+// MakeMaster creates a Master, initializes map-phase state, and starts the RPC server.
+// Called by mrmaster.go with input file list and desired number of reduce tasks.
 func MakeMaster(files []string, nReduce int) *Master {
 	m := Master{}
-
-	// 初始化Master
 	m.IsDone = false
 	m.Files = files
 	m.MapNum = len(files)
@@ -55,105 +43,93 @@ func MakeMaster(files []string, nReduce int) *Master {
 	for k := range m.TaskState {
 		m.TaskState[k].Status = TaskStatusReady
 	}
-
-	// 开启线程监听
 	m.server()
-
 	return &m
 }
 
-// 启动一个线程监听worker.go的RPC请求
+// server starts the RPC server on a Unix domain socket so Workers can connect.
 func (m *Master) server() {
 	rpc.Register(m)
 	rpc.HandleHTTP()
-	// windows & mac RPC config
-	l, e := net.Listen("tcp", "127.0.0.1:1234")
-	// linux RPC config
-	// os.Remove("mr-socket")
-	// l, e := net.Listen("unix", "mr-socket")
+	sockname := masterSock()
+	os.Remove(sockname) // remove stale socket file from previous runs
+	l, e := net.Listen("unix", sockname)
 	if e != nil {
 		log.Fatal("listen error:", e)
 	}
 	go http.Serve(l, nil)
 }
 
-// 处理任务请求
+// masterSock returns the Unix socket file path shared between Master and Workers.
+func masterSock() string {
+	return "mr-socket"
+}
+
+// HandleTaskReq is the RPC handler for worker task requests.
+// It blocks on TaskChan until a task is available, then marks it as Running.
 func (m *Master) HandleTaskReq(args *ReqTaskArgs, reply *ReqTaskReply) error {
-	fmt.Println("开始处理任务请求...")
-	if !args.WorkerStatus {
-		return errors.New("当前worker已下线")
-	}
-	// 任务出队列
 	task, ok := <-m.TaskChan
-	if ok == true {
-		reply.Task = task
-		// 任务状态置为执行中
-		m.TaskState[task.TaskIndex].Status = TaskStatusRunning
-		// 记录任务开始执行时间
-		m.TaskState[task.TaskIndex].StartTime = time.Now()
-	} else {
-		// 若队列中已经没有任务，则任务全部完成，结束
+	if !ok {
+		// channel closed → all tasks done
 		reply.TaskDone = true
+		return nil
 	}
+	m.Mutex.Lock()
+	defer m.Mutex.Unlock()
+	reply.Task = task
+	m.TaskState[task.TaskIndex].Status = TaskStatusRunning
+	m.TaskState[task.TaskIndex].StartTime = time.Now()
 	return nil
 }
 
-// 处理任务报告
+// HandleTaskReport is the RPC handler for worker task completion reports.
 func (m *Master) HandleTaskReport(args *ReportTaskArgs, reply *ReportTaskReply) error {
-	fmt.Println("开始处理任务报告...")
-	if !args.WorkerStatus {
-		reply.MasterAck = false
-		return errors.New("当前worker已下线")
-	}
-	if args.IsDone == true {
-		// 任务已完成
+	m.Mutex.Lock()
+	defer m.Mutex.Unlock()
+	if args.IsDone {
 		m.TaskState[args.TaskIndex].Status = TaskStatusFinish
 	} else {
-		// 任务执行错误
 		m.TaskState[args.TaskIndex].Status = TaskStatusErr
 	}
 	reply.MasterAck = true
 	return nil
 }
 
-// 循环调用 Done() 来判定任务是否完成
+// Done is called periodically by mrmaster.go (every ~1 second).
+// It scans all task states, enqueues ready/failed tasks, checks timeouts,
+// and handles phase transitions (Map→Reduce→Done).
 func (m *Master) Done() bool {
 	ret := false
-
 	finished := true
+
 	m.Mutex.Lock()
 	defer m.Mutex.Unlock()
 	for key, ts := range m.TaskState {
 		switch ts.Status {
 		case TaskStatusReady:
-			// 任务就绪
 			finished = false
 			m.addTask(key)
 		case TaskStatusQueue:
-			// 任务队列中
 			finished = false
 		case TaskStatusRunning:
-			// 任务执行中
 			finished = false
 			m.checkTask(key)
 		case TaskStatusFinish:
-			// 任务已完成
+			// done, skip
 		case TaskStatusErr:
-			// 任务错误
 			finished = false
 			m.addTask(key)
 		default:
-			panic("任务状态异常...")
+			panic("unexpected task status")
 		}
 	}
-	// 任务完成
+
 	if finished {
-		// 判断阶段
-		// map则初始化reduce阶段
-		// reduce则结束
 		if m.TaskPhase == MapPhase {
+			// all map tasks done → switch to reduce phase
 			m.initReduceTask()
 		} else {
+			// all reduce tasks done → job complete
 			m.IsDone = true
 			close(m.TaskChan)
 		}
@@ -164,7 +140,7 @@ func (m *Master) Done() bool {
 	return ret
 }
 
-// 初始化reduce阶段
+// initReduceTask transitions from map to reduce phase by resetting task states.
 func (m *Master) initReduceTask() {
 	m.TaskPhase = ReducePhase
 	m.IsDone = false
@@ -174,9 +150,9 @@ func (m *Master) initReduceTask() {
 	}
 }
 
-// 将任务放入任务队列中
+// addTask enqueues a task into TaskChan using a goroutine to avoid blocking
+// while holding the mutex (which would cause deadlock if the channel is full).
 func (m *Master) addTask(taskIndex int) {
-	// 构造任务信息
 	m.TaskState[taskIndex].Status = TaskStatusQueue
 	task := Task{
 		FileName:  "",
@@ -189,15 +165,14 @@ func (m *Master) addTask(taskIndex int) {
 	if m.TaskPhase == MapPhase {
 		task.FileName = m.Files[taskIndex]
 	}
-	// 放入任务队列
-	m.TaskChan <- task
+	go func() { m.TaskChan <- task }()
 }
 
-// 检查任务处理是否超时
+// checkTask re-enqueues a task if it has been running longer than MaxTaskRunTime,
+// assuming the assigned worker has crashed or is too slow.
 func (m *Master) checkTask(taskIndex int) {
 	timeDuration := time.Now().Sub(m.TaskState[taskIndex].StartTime)
 	if timeDuration > MaxTaskRunTime {
-		// 任务超时重新加入队列
 		m.addTask(taskIndex)
 	}
 }

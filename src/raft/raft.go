@@ -18,14 +18,16 @@ package raft
 //
 
 import (
+	"math/rand"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Januslll/mit-go/src/labrpc"
 )
 
 // import "bytes"
-// import "labgob"
+// import "../labgob"
 
 //
 // as each Raft peer becomes aware that successive log entries are
@@ -44,6 +46,28 @@ type ApplyMsg struct {
 	CommandIndex int
 }
 
+// State represents the role of a Raft node.
+type State int
+
+const (
+	Follower State = iota
+	Candidate
+	Leader
+)
+
+// Timing constants for election and heartbeat.
+const (
+	HeartbeatInterval  = 100 * time.Millisecond
+	ElectionTimeoutMin = 300 // ms
+	ElectionTimeoutMax = 500 // ms
+)
+
+// LogEntry stores a command with the term when it was received by the leader.
+type LogEntry struct {
+	Command interface{}
+	Term    int
+}
+
 //
 // A Go object implementing a single Raft peer.
 //
@@ -58,22 +82,34 @@ type Raft struct {
 	// Look at the paper's Figure 2 for a description of what
 	// state a Raft server must maintain.
 
-	currentTerm int                 // service current term
-	votedFor    int                 // vote for service id
-	log         map[int]interface{} // log item
-	commitIndex int                 // last commit item index
-	lastApplied int                 // last applied item index
-	nextIndex   []int               // the leader maintain the next item index for each server,init from leader's last item index +1
-	matchIndex  []int               // the leader maintain the last applied item index for each server,init from 0
+	// TODO: Add fields for Lab 2A:
+	//   - currentTerm int         (current term number, starts at 0)
+	//   - votedFor    int         (candidateId that received vote, -1 if none)
+	//   - log         []LogEntry  (log entries; first index is 1)
+	//   - state       State       (Follower / Candidate / Leader)
+	//   - applyCh     chan ApplyMsg
+	//   - electionTimer  *time.Timer
+	//   - heartbeatTimer *time.Timer
+	currentTerm    int
+	votedFor       int
+	log            []LogEntry
+	state          State
+	applyCh        chan ApplyMsg
+	electionTimer  *time.Timer
+	heartbeatTimer *time.Timer
 }
 
 // return currentTerm and whether this server
 // believes it is the leader.
 func (rf *Raft) GetState() (int, bool) {
-
 	var term int
 	var isleader bool
 	// Your code here (2A).
+	// TODO: Lock, read currentTerm and state, unlock, return
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	term = rf.currentTerm
+	isleader = rf.state == Leader
 	return term, isleader
 }
 
@@ -121,10 +157,10 @@ func (rf *Raft) readPersist(data []byte) {
 //
 type RequestVoteArgs struct {
 	// Your data here (2A, 2B).
-	Term         int // 任期号
-	CandidateID  int // 候选人ID
-	LastLogIndex int // 候选人最新日志条目索引值
-	LastLogTerm  int // 候选人最新日志条目对应的任期号
+	Term         int // candidate's term
+	CandidateId  int // candidate requesting vote
+	LastLogIndex int // index of candidate's last log entry
+	LastLogTerm  int // term of candidate's last log entry
 }
 
 //
@@ -133,8 +169,21 @@ type RequestVoteArgs struct {
 //
 type RequestVoteReply struct {
 	// Your data here (2A).
-	Term        int  // 当前任期号(接受者任期号)
-	VoteGranted bool // 为候选人投票为true，否则为false
+	Term        int  // currentTerm, for candidate to update itself
+	VoteGranted bool // true means candidate received vote
+}
+
+// AppendEntriesArgs is the RPC argument for AppendEntries (heartbeat in 2A).
+type AppendEntriesArgs struct {
+	Term     int // leader's term
+	LeaderId int // so follower can redirect clients
+	// More fields will be added in 2B
+}
+
+// AppendEntriesReply is the RPC reply for AppendEntries.
+type AppendEntriesReply struct {
+	Term    int  // currentTerm, for leader to update itself
+	Success bool // true if follower accepted
 }
 
 //
@@ -142,8 +191,57 @@ type RequestVoteReply struct {
 //
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	// Your code here (2A, 2B).
-	curTerm, isLeader := rf.GetState()
+	// TODO: Implement in step 2A.2
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	reply.Term = rf.currentTerm
+	if args.Term < rf.currentTerm {
+		reply.VoteGranted = false
+		return
+	}
+	if args.Term > rf.currentTerm {
+		rf.currentTerm = args.Term
+		rf.votedFor = -1
+		rf.state = Follower
+	}
+	if rf.votedFor == -1 || rf.votedFor == args.CandidateId {
+		if len(rf.log) > 0 && rf.isLogUpToDate(args.LastLogIndex, args.LastLogTerm) {
+			rf.votedFor = args.CandidateId
+			reply.VoteGranted = true
+			rf.electionTimer.Reset(randomElectionTimeout())
+		} else {
+			reply.VoteGranted = false
+		}
+	} else {
+		reply.VoteGranted = false
+	}
+	reply.Term = rf.currentTerm
+}
 
+func (rf *Raft) isLogUpToDate(lastLogIndex, lastLogTerm int) bool {
+	myLastIndex := len(rf.log) - 1
+	myLastTerm := rf.log[myLastIndex].Term
+	return lastLogTerm > myLastTerm || (lastLogTerm == myLastTerm && lastLogIndex >= myLastIndex)
+}
+
+// AppendEntries RPC handler.
+func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
+	// Your code here (2A, 2B).
+	// TODO: Implement in step 2A.3
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	if args.Term < rf.currentTerm {
+		reply.Success = false
+	} else {
+		reply.Success = true
+		rf.state = Follower
+		if args.Term > rf.currentTerm {
+			rf.currentTerm = args.Term
+			rf.votedFor = -1
+		}
+		rf.electionTimer.Reset(randomElectionTimeout())
+	}
+	reply.Term = rf.currentTerm
 }
 
 //
@@ -180,6 +278,11 @@ func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *Reques
 	return ok
 }
 
+func (rf *Raft) sendAppendEntries(server int, args *AppendEntriesArgs, reply *AppendEntriesReply) bool {
+	ok := rf.peers[server].Call("Raft.AppendEntries", args, reply)
+	return ok
+}
+
 //
 // the service using Raft (e.g. a k/v server) wants to start
 // agreement on the next command to be appended to Raft's log. if this
@@ -197,7 +300,7 @@ func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *Reques
 func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	index := -1
 	term := -1
-	isLeader := true
+	isLeader := false
 
 	// Your code here (2B).
 
@@ -224,6 +327,12 @@ func (rf *Raft) killed() bool {
 	return z == 1
 }
 
+// randomElectionTimeout returns a random duration between ElectionTimeoutMin and ElectionTimeoutMax.
+func randomElectionTimeout() time.Duration {
+	ms := ElectionTimeoutMin + rand.Intn(ElectionTimeoutMax-ElectionTimeoutMin)
+	return time.Duration(ms) * time.Millisecond
+}
+
 //
 // the service or tester wants to create a Raft server. the ports
 // of all the Raft servers (including this one) are in peers[]. this
@@ -243,9 +352,130 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.me = me
 
 	// Your initialization code here (2A, 2B, 2C).
+	// TODO:
+	// 1. Initialize persistent state: currentTerm=0, votedFor=-1, log=empty (with a dummy entry at index 0)
+	// 2. Initialize volatile state: state=Follower
+	// 3. Store applyCh
+	// 4. Create electionTimer with randomElectionTimeout()
+	// 5. Create heartbeatTimer with HeartbeatInterval, then Stop() it (only Leader uses it)
+	// 6. Start goroutine: go rf.ticker()
 
+	rf.currentTerm = 0
+	rf.votedFor = -1
+	rf.log = []LogEntry{{Command: nil, Term: 0}}
+	rf.state = Follower
+	rf.applyCh = applyCh
+	rf.electionTimer = time.NewTimer(randomElectionTimeout())
+	rf.heartbeatTimer = time.NewTimer(HeartbeatInterval)
+	rf.heartbeatTimer.Stop()
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
 
+	go rf.ticker()
+
 	return rf
+}
+
+// ticker is the main event loop. Runs in a background goroutine.
+// Listens to timer events and triggers election or heartbeat accordingly.
+func (rf *Raft) ticker() {
+	for !rf.killed() {
+		// TODO: Use select to listen to:
+		//   case <-rf.electionTimer.C:  → startElection()
+		//   case <-rf.heartbeatTimer.C: → broadcastHeartbeat()
+		select {
+		case <-rf.electionTimer.C:
+			rf.startElection()
+		case <-rf.heartbeatTimer.C:
+			rf.broadcastHeartbeat()
+		}
+	}
+}
+
+// startElection is called when election timeout fires.
+// TODO: Implement in step 2A.4
+func (rf *Raft) startElection() {
+	rf.mu.Lock()
+	rf.currentTerm++
+	rf.votedFor = rf.me
+	rf.state = Candidate
+	rf.electionTimer.Reset(randomElectionTimeout())
+	args := RequestVoteArgs{
+		Term:         rf.currentTerm,
+		CandidateId:  rf.me,
+		LastLogIndex: len(rf.log) - 1,
+		LastLogTerm:  rf.log[len(rf.log)-1].Term,
+	}
+	rf.mu.Unlock()
+	replyCount := 1
+	for i := range rf.peers {
+		if i == rf.me {
+			continue
+		}
+		go func(server int) {
+			reply := RequestVoteReply{}
+			ok := rf.sendRequestVote(server, &args, &reply)
+			if ok {
+				rf.mu.Lock()
+				defer rf.mu.Unlock()
+				if reply.Term > rf.currentTerm {
+					rf.currentTerm = reply.Term
+					rf.votedFor = -1
+					rf.state = Follower
+					rf.electionTimer.Reset(randomElectionTimeout())
+					rf.heartbeatTimer.Stop()
+					return
+				}
+				if rf.currentTerm != args.Term || rf.state != Candidate {
+					return
+				}
+				if reply.VoteGranted {
+					replyCount++
+					if replyCount > len(rf.peers)/2 {
+						rf.state = Leader
+						rf.electionTimer.Stop()
+						rf.heartbeatTimer.Reset(HeartbeatInterval)
+						return
+					}
+				}
+			}
+		}(i)
+	}
+}
+
+// broadcastHeartbeat is called when heartbeat timer fires (Leader only).
+// TODO: Implement in step 2A.5
+func (rf *Raft) broadcastHeartbeat() {
+	rf.mu.Lock()
+	if rf.state != Leader {
+		rf.heartbeatTimer.Stop()
+		rf.mu.Unlock()
+		return
+	}
+	args := AppendEntriesArgs{
+		Term:     rf.currentTerm,
+		LeaderId: rf.me,
+	}
+	rf.heartbeatTimer.Reset(HeartbeatInterval)
+	rf.mu.Unlock()
+	for i := range rf.peers {
+		if i == rf.me {
+			continue
+		}
+		go func(server int) {
+			reply := AppendEntriesReply{}
+			ok := rf.sendAppendEntries(server, &args, &reply)
+			if !ok {
+				return
+			}
+			rf.mu.Lock()
+			defer rf.mu.Unlock()
+			if reply.Term > rf.currentTerm {
+				rf.currentTerm = reply.Term
+				rf.state = Follower
+				rf.votedFor = -1
+				rf.electionTimer.Reset(randomElectionTimeout())
+			}
+		}(i)
+	}
 }
